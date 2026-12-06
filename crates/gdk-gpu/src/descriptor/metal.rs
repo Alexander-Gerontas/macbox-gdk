@@ -1764,18 +1764,42 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
     Some(staging)
 }
 
-/// Slots whose buffer lookup missed a wrap, keyed by 64 KiB page (`va >> 16`),
-/// so only newly arriving wraps covering that exact page re-queue those slots.
-static MISSED_WAITS: Mutex<Option<HashMap<u64, Vec<(usize, u32)>>>> = Mutex::new(None);
+/// Slots whose view was cut short by a page no wrap holds, so that a wrap
+/// covering that page re-queues them. Each slot has at most one entry: when it
+/// waits on another page the old entry leaves, so the entries never outnumber
+/// the live slots (a heap's entries go when the heap drops).
+#[derive(Default)]
+struct MissedWaits {
+    /// Waiting slots `(heap, slot)` by the 64 KiB page (`va >> 16`) they wait on.
+    by_page: HashMap<u64, Vec<(usize, u32)>>,
+    /// The page each waiting slot waits on.
+    page_of: HashMap<(usize, u32), u64>,
+}
+
+static MISSED_WAITS: Mutex<Option<MissedWaits>> = Mutex::new(None);
 static MISSED_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn note_missed_slot(page: u64, heap: usize, slot: u32) {
-    let mut map = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-    let list = map.get_or_insert_with(HashMap::new).entry(page).or_default();
-    if !list.contains(&(heap, slot)) {
-        list.push((heap, slot));
-        MISSED_WAITS_COUNT.fetch_add(1, Ordering::Release);
+    let mut guard = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let waits = guard.get_or_insert_with(MissedWaits::default);
+    let key = (heap, slot);
+    match waits.page_of.get(&key).copied() {
+        Some(old) if old == page => return,
+        Some(old) => {
+            // Waits on another page now: its old entry goes (the count stays).
+            if let Some(list) = waits.by_page.get_mut(&old) {
+                list.retain(|&e| e != key);
+                if list.is_empty() {
+                    waits.by_page.remove(&old);
+                }
+            }
+        }
+        None => {
+            MISSED_WAITS_COUNT.fetch_add(1, Ordering::Release);
+        }
     }
+    waits.page_of.insert(key, page);
+    waits.by_page.entry(page).or_default().push(key);
 }
 
 /// Wakes any descriptor slots waiting on pages inside `[at .. at + len)`.
@@ -1787,18 +1811,21 @@ pub(crate) fn wraps_arrived(at: u64, len: u64) {
     let last_page = at.saturating_add(len - 1) >> 16;
     let woken: Vec<(usize, u32)> = {
         let mut guard = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = guard.as_mut() else { return };
-        let pages: Vec<u64> = if (last_page - first_page) < map.len() as u64 {
-            (first_page..=last_page).filter(|p| map.contains_key(p)).collect()
+        let Some(waits) = guard.as_mut() else { return };
+        let pages: Vec<u64> = if (last_page - first_page) < waits.by_page.len() as u64 {
+            (first_page..=last_page).filter(|p| waits.by_page.contains_key(p)).collect()
         } else {
-            map.keys().copied().filter(|&p| p >= first_page && p <= last_page).collect()
+            waits.by_page.keys().copied().filter(|&p| p >= first_page && p <= last_page).collect()
         };
         if pages.is_empty() {
             return;
         }
         let mut out = Vec::new();
         for p in pages {
-            if let Some(list) = map.remove(&p) {
+            if let Some(list) = waits.by_page.remove(&p) {
+                for key in &list {
+                    waits.page_of.remove(key);
+                }
                 MISSED_WAITS_COUNT.fetch_sub(list.len(), Ordering::Release);
                 out.extend(list);
             }
@@ -1833,14 +1860,14 @@ fn forget_missed_heap(heap: usize) {
         return;
     }
     let mut guard = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = guard.as_mut() else { return };
-    let mut removed = 0usize;
-    map.retain(|_, list| {
-        let before = list.len();
+    let Some(waits) = guard.as_mut() else { return };
+    let before = waits.page_of.len();
+    waits.page_of.retain(|&(h, _), _| h != heap);
+    waits.by_page.retain(|_, list| {
         list.retain(|&(h, _)| h != heap);
-        removed += before - list.len();
         !list.is_empty()
     });
+    let removed = before - waits.page_of.len();
     if removed > 0 {
         MISSED_WAITS_COUNT.fetch_sub(removed, Ordering::Release);
     }
@@ -3459,6 +3486,39 @@ mod tests {
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
+
+    /// The waiting entries of heap `heap` (fake heap ids in these tests).
+    fn waiting_for(heap: usize) -> usize {
+        let guard = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map_or(0, |w| w.page_of.keys().filter(|&&(h, _)| h == heap).count())
+    }
+
+    /// A slot has one waiting entry: it does not grow with every miss, it moves
+    /// to the page it now waits on, and a heap's entries leave with the heap.
+    #[test]
+    fn a_waiting_slot_has_one_entry_that_moves_with_its_page() {
+        const HEAP: usize = 0xA0_0000_0001;
+        const PAGE_A: u64 = 0xF0_0000;
+        const PAGE_B: u64 = 0xF0_0001;
+        forget_missed_heap(HEAP);
+        note_missed_slot(PAGE_A, HEAP, 5);
+        note_missed_slot(PAGE_A, HEAP, 5);
+        note_missed_slot(PAGE_A, HEAP, 5);
+        assert_eq!(waiting_for(HEAP), 1, "repeated misses on one page keep one entry");
+        note_missed_slot(PAGE_B, HEAP, 5);
+        assert_eq!(waiting_for(HEAP), 1, "a slot that waits on another page moves, it does not add");
+        {
+            let guard = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+            let waits = guard.as_ref().expect("waits");
+            assert!(!waits.by_page.contains_key(&PAGE_A), "the old page no longer lists the slot");
+            assert_eq!(waits.by_page.get(&PAGE_B), Some(&vec![(HEAP, 5)]));
+        }
+        // A wrap of the old page does not wake it.
+        wraps_arrived(PAGE_A << 16, 1 << 16);
+        assert_eq!(waiting_for(HEAP), 1, "the slot still waits on its current page");
+        forget_missed_heap(HEAP);
+        assert_eq!(waiting_for(HEAP), 0, "the heap's entries leave with it");
+    }
     /// A typed view over a range that only its first page is wrapped for
     /// reads that page now and waits on the rest (`typed_view`).
     #[test]
